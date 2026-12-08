@@ -1,5 +1,10 @@
 
-from fastapi import FastAPI, HTTPException
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    WebSocket,
+    WebSocketDisconnect
+)
 from pydantic import BaseModel
 import sqlite3
 import os
@@ -10,6 +15,9 @@ from datetime import datetime
 app = FastAPI(title="Python DS Server")
 
 DB = os.environ.get("DATABASE_PATH", "python_ds.db")
+
+# Активные подключения для сигнализации звонков
+active_calls = {}
 
 
 # ============== DATABASE ==============
@@ -136,7 +144,8 @@ def status():
 
     return {
         "status": "online",
-        "registered_users": count
+        "registered_users": count,
+        "active_call_connections": len(active_calls)
     }
 
 
@@ -458,6 +467,83 @@ def send_message(data: MessageData, token: str):
     con.close()
 
     return {"ok": True}
+
+
+# ============== VOICE CALL SIGNALING ==============
+
+@app.websocket("/ws/call/{token}")
+async def voice_call(websocket: WebSocket, token: str):
+
+    try:
+        user_id = get_user(token)
+    except Exception:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+
+    active_calls[user_id] = websocket
+
+    try:
+        while True:
+            data = await websocket.receive_json()
+
+            receiver = data.get("to")
+            call_type = data.get("type")
+
+            if not isinstance(receiver, int):
+                continue
+
+            if call_type not in (
+                "offer",
+                "answer",
+                "ice",
+                "hangup"
+            ):
+                continue
+
+            con = connect()
+
+            friendship = con.execute("""
+                SELECT id FROM friend_requests
+                WHERE (
+                    (sender=? AND receiver=?)
+                    OR (sender=? AND receiver=?)
+                )
+                AND status='accepted'
+            """, (
+                user_id,
+                receiver,
+                receiver,
+                user_id
+            )).fetchone()
+
+            con.close()
+
+            if not friendship:
+                continue
+
+            target = active_calls.get(receiver)
+
+            if target:
+                try:
+                    await target.send_json({
+                        "from": user_id,
+                        "type": call_type,
+                        "data": data.get("data")
+                    })
+                except Exception:
+                    active_calls.pop(receiver, None)
+
+    except WebSocketDisconnect:
+        pass
+
+    except Exception as e:
+        print("Call signaling error:", e)
+
+    finally:
+        if active_calls.get(user_id) is websocket:
+            del active_calls[user_id]
 
 
 # ============== RUN ==============
